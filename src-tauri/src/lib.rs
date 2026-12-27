@@ -1,10 +1,13 @@
+pub mod antigravity;
 pub mod commands;
 pub mod db;
 pub mod indexer;
+pub mod lan;
 pub mod logger;
 pub mod parser;
+pub mod stats;
 
-use commands::AppState;
+use commands::{AppState, SharedState};
 use indexer::IndexerStatus;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -97,12 +100,27 @@ pub fn run() {
                     }
                 };
 
-                app.manage(AppState {
+                let lan_config_path = if let Ok(app_dir) = app.path().app_data_dir() {
+                    std::fs::create_dir_all(&app_dir).ok();
+                    app_dir.join("lan.json")
+                } else {
+                    std::fs::create_dir_all("data").ok();
+                    PathBuf::from("data").join("lan.json")
+                };
+
+                let shared = Arc::new(SharedState {
                     db_path: db_path.clone(),
                     root_dir: root_dir.clone(),
                     status: Arc::clone(&status),
                     db: Mutex::new(conn),
                 });
+                let lan = Arc::new(lan::LanManager::new(lan_config_path, Arc::clone(&shared)));
+                if lan.always_serve() {
+                    if let Err(e) = lan.start() {
+                        logf!("lan auto-start failed: {}", e);
+                    }
+                }
+                app.manage(AppState { shared, lan });
 
                 // Spawn background indexing thread
                 let status_bg = Arc::clone(&status);
@@ -134,6 +152,12 @@ pub fn run() {
             commands::search,
             commands::session_detail,
             commands::resume_session,
+            commands::continue_in,
+            commands::new_session,
+            commands::session_usage,
+            commands::stats,
+            commands::lan_status,
+            commands::lan_set,
             commands::log_frontend
         ])
         .run(tauri::generate_context!())

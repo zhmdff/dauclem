@@ -40,6 +40,8 @@ pub struct TranscriptMeta {
     pub title: Option<String>,
     pub custom: Option<String>,
     pub cwd: Option<String>,
+    /// "cli", "claude-desktop", … as Claude Code logged it.
+    pub entrypoint: Option<String>,
     pub first: i64,
     pub last: i64,
 }
@@ -56,7 +58,7 @@ static SKIP_PREFIXES: &[&str] = &[
     "<command-args",
 ];
 
-fn clean(s: &str) -> Option<String> {
+pub(crate) fn clean(s: &str) -> Option<String> {
     let t = s.trim();
     if t.is_empty() {
         return None;
@@ -76,7 +78,7 @@ fn clean(s: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn extract_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn extract_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
     let start = s.find(&open)? + open.len();
@@ -139,6 +141,9 @@ pub fn parse_file(raw: &str, is_sub: bool) -> (Vec<ParsedItem>, TranscriptMeta) 
             if let Some(cwd) = o.get("cwd").and_then(Value::as_str) {
                 meta.cwd = Some(cwd.to_string());
             }
+        }
+        if meta.entrypoint.is_none() {
+            meta.entrypoint = o.get("entrypoint").and_then(Value::as_str).map(str::to_string);
         }
         if t != "user" && t != "assistant" {
             continue;
@@ -295,7 +300,10 @@ fn trunc(s: &str, n: usize) -> String {
 /// Corresponds to server.js `view(file, isSub)`:
 /// stitches tool results into tool objects, truncates values for UI display.
 pub fn view_items(raw: &str, is_sub: bool) -> Vec<ParsedItem> {
-    let (items, _) = parse_file(raw, is_sub);
+    stitch(parse_file(raw, is_sub).0)
+}
+
+pub fn stitch(items: Vec<ParsedItem>) -> Vec<ParsedItem> {
     let mut out: Vec<ParsedItem> = Vec::new();
     let mut by_tool: HashMap<String, usize> = HashMap::new(); // toolUseId -> index in `out`
 
@@ -349,7 +357,7 @@ pub fn view_items(raw: &str, is_sub: bool) -> Vec<ParsedItem> {
     out
 }
 
-fn make_item(seq: usize, cat: &str, kind: &str, ts: i64, text: String) -> ParsedItem {
+pub(crate) fn make_item(seq: usize, cat: &str, kind: &str, ts: i64, text: String) -> ParsedItem {
     ParsedItem {
         seq,
         cat: cat.to_string(),

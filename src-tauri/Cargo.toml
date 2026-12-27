@@ -1,6 +1,6 @@
 [package]
 name = "dauclem"
-version = "1.0.4"
+version = "1.0.6"
 description = "Fast local viewer + search for Claude Code chat history"
 authors = ["zhmdff <zhmdff@gmail.com>"]
 edition = "2021"
@@ -21,6 +21,9 @@ rusqlite = { version = "0.32", features = ["bundled-full"] }
 dirs = "6"
 once_cell = "1"
 rayon = "1"
+tiny_http = "0.12"
+qrcode = { version = "0.14", default-features = false }
+url = "2"
 
 [profile.release]
 opt-level = 3

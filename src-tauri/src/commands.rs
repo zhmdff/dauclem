@@ -1,7 +1,7 @@
 // commands.rs — Tauri IPC commands matching server.js API
 
 use crate::indexer::IndexerStatus;
-use crate::parser::view_items;
+use crate::parser::{stitch, view_items};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::fs;
@@ -10,11 +10,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub struct AppState {
+pub struct SharedState {
     pub db_path: PathBuf,
     pub root_dir: PathBuf,
     pub status: Arc<IndexerStatus>,
     pub db: Mutex<Connection>,
+}
+
+pub struct AppState {
+    pub shared: Arc<SharedState>,
+    pub lan: Arc<crate::lan::LanManager>,
 }
 
 #[derive(Serialize)]
@@ -26,8 +31,7 @@ pub struct StatusDto {
     pub version: u64,
 }
 
-#[tauri::command]
-pub fn status(state: tauri::State<AppState>) -> StatusDto {
+pub fn status_data(state: &SharedState) -> StatusDto {
     StatusDto {
         indexing: state.status.indexing.load(Ordering::Relaxed),
         done: state.status.done.load(Ordering::Relaxed),
@@ -35,6 +39,11 @@ pub fn status(state: tauri::State<AppState>) -> StatusDto {
         error: None,
         version: state.status.version.load(Ordering::Relaxed),
     }
+}
+
+#[tauri::command]
+pub fn status(state: tauri::State<AppState>) -> StatusDto {
+    status_data(&state.shared)
 }
 
 #[derive(Serialize)]
@@ -45,8 +54,7 @@ pub struct ProjectDto {
     pub last: Option<i64>,
 }
 
-#[tauri::command]
-pub fn projects(state: tauri::State<AppState>) -> Result<Vec<ProjectDto>, String> {
+pub fn projects_data(state: &SharedState) -> Result<Vec<ProjectDto>, String> {
     let conn = state.db.lock().map_err(|e| {
         crate::logf!("projects: db lock failed: {}", e);
         e.to_string()
@@ -84,6 +92,11 @@ pub fn projects(state: tauri::State<AppState>) -> Result<Vec<ProjectDto>, String
 }
 
 #[tauri::command]
+pub fn projects(state: tauri::State<AppState>) -> Result<Vec<ProjectDto>, String> {
+    projects_data(&state.shared)
+}
+
+#[tauri::command]
 pub fn log_frontend(msg: String) {
     crate::logf!("[ui] {}", msg);
 }
@@ -102,20 +115,21 @@ pub struct SessionSummaryDto {
     pub n_act: i64,
     pub n_sub: i64,
     pub n_agents: i64,
+    /// "claude", "desktop", "antigravity", "antigravity-cli" or "antigravity-ide"
+    pub source: String,
 }
 
-#[tauri::command]
-pub fn sessions(
+pub fn sessions_data(
     project: Option<String>,
-    state: tauri::State<AppState>,
+    state: &SharedState,
 ) -> Result<Vec<SessionSummaryDto>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let proj = project.unwrap_or_default();
 
     let sql = if !proj.is_empty() {
-        "SELECT id, project, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents FROM sessions WHERE project=? ORDER BY last_ts DESC"
+        "SELECT id, project, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents, COALESCE(source,'claude') FROM sessions WHERE project=? ORDER BY last_ts DESC"
     } else {
-        "SELECT id, project, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents FROM sessions ORDER BY last_ts DESC"
+        "SELECT id, project, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents, COALESCE(source,'claude') FROM sessions ORDER BY last_ts DESC"
     };
 
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -134,6 +148,7 @@ pub fn sessions(
             n_act: row.get(9)?,
             n_sub: row.get(10)?,
             n_agents: row.get(11)?,
+            source: row.get(12)?,
         })
     };
 
@@ -156,39 +171,97 @@ pub fn sessions(
 }
 
 #[tauri::command]
-pub fn resume_session(id: String, state: tauri::State<AppState>) -> Result<(), String> {
+pub fn sessions(
+    project: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<SessionSummaryDto>, String> {
+    sessions_data(project, &state.shared)
+}
+
+/// Folder to open a session in, its source and its transcript.
+fn launch_info(id: &str, state: &SharedState) -> Result<(PathBuf, String, String), String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("bad session id".to_string());
     }
-    let cwd: Option<String> = {
+    let (cwd, source, file): (Option<String>, String, String) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        conn.query_row("SELECT cwd FROM sessions WHERE id=?", params![id], |r| r.get(0))
-            .map_err(|_| "session not found".to_string())?
+        conn.query_row("SELECT cwd, COALESCE(source,'claude'), file FROM sessions WHERE id=?", params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|_| "session not found".to_string())?
     };
     let dir = cwd
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(dirs::home_dir)
         .ok_or_else(|| "no working directory".to_string())?;
-    crate::logf!("resume_session: id={} dir={}", id, dir.display());
+    Ok((dir, source, file))
+}
 
-    #[cfg(windows)]
-    {
-        use std::process::Command;
-        // `start` opens a new console window; /D sets its cwd; cmd /K keeps it open.
-        Command::new("cmd")
-            .args(["/C", "start", "Claude resume", "/D"])
-            .arg(&dir)
-            .args(["cmd", "/K", "claude", "--resume", &id])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+#[tauri::command]
+pub fn resume_session(id: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let (dir, source, _) = launch_info(&id, &state.shared)?;
+    crate::logf!("resume_session: id={} source={} dir={}", id, source, dir.display());
+    match source.as_str() {
+        "antigravity-cli" => open_terminal(&dir, "agy", &["--conversation", &id]),
+        s if crate::antigravity::is_source(s) => Err("only Antigravity CLI sessions can be resumed".to_string()),
+        _ => open_terminal(&dir, "claude", &["--resume", &id]),
     }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        Err("resume only supported on Windows".to_string())
+}
+
+/// Start a new session in another agent, pointed at this session's transcript.
+#[tauri::command]
+pub fn continue_in(id: String, agent: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let (program, flags): (&str, &[&str]) = match agent.as_str() {
+        "claude" => ("claude", &[]),
+        "antigravity" => ("agy", &["-i"]),
+        "gemini" => ("gemini", &["-i"]),
+        "opencode" => ("opencode", &["--prompt"]),
+        _ => return Err("unknown agent".to_string()),
+    };
+    let (dir, source, file) = launch_info(&id, &state.shared)?;
+    crate::logf!("continue_in: id={} source={} agent={} dir={}", id, source, agent, dir.display());
+    let prompt = handoff_prompt(&source, &file);
+    open_terminal(&dir, program, &[flags, &[prompt.as_str()]].concat())
+}
+
+fn handoff_prompt(source: &str, file: &str) -> String {
+    let from = if crate::antigravity::is_source(source) { "Antigravity" } else { "Claude Code" };
+    format!("Continue the work from this {from} session. Read the transcript, latest part first, check it against the current code, then summarize where it stopped: {file}")
+}
+
+#[tauri::command]
+pub fn new_session(project: String, state: tauri::State<AppState>) -> Result<(), String> {
+    // Same MIN(cwd) as `projects`, so the folder matches the dropdown label.
+    let cwd: Option<String> = {
+        let conn = state.shared.db.lock().map_err(|e| e.to_string())?;
+        conn.query_row("SELECT MIN(cwd) FROM sessions WHERE project=?", params![project], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+    };
+    let dir = PathBuf::from(cwd.ok_or_else(|| "project folder unknown".to_string())?);
+    if !dir.is_dir() {
+        return Err(format!("folder not found: {}", dir.display()));
     }
+    crate::logf!("new_session: project={} dir={}", project, dir.display());
+    open_terminal(&dir, "claude", &[])
+}
+
+#[cfg(windows)]
+fn open_terminal(dir: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+    // `start` opens a new console window that inherits our cwd; cmd /K keeps it open.
+    // The title needs its space: only a quoted first argument is read as a title.
+    std::process::Command::new("cmd")
+        .args(["/C", "start", &format!("Dauclem {program}"), "cmd", "/K", program])
+        .args(args)
+        .current_dir(dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_terminal(_dir: &Path, _program: &str, _args: &[&str]) -> Result<(), String> {
+    Err("only supported on Windows".to_string())
 }
 
 fn fts_query(s: &str) -> String {
@@ -242,6 +315,7 @@ pub struct SearchHitDto {
     pub title: String,
     pub project: String,
     pub cwd: Option<String>,
+    pub source: String,
 }
 
 #[derive(Serialize)]
@@ -255,15 +329,18 @@ pub struct SearchResponseDto {
     pub error: Option<String>,
 }
 
-#[tauri::command]
-pub fn search(
+pub fn search_data(
     q: String,
     cats: Option<String>,
     project: Option<String>,
     sort: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
-    state: tauri::State<AppState>,
+    from: Option<i64>,
+    to: Option<i64>,
+    tool: Option<String>,
+    source: Option<String>,
+    state: &SharedState,
 ) -> SearchResponseDto {
     let match_query = fts_query(&q);
     if match_query.is_empty() {
@@ -304,7 +381,7 @@ pub fn search(
     let cat_placeholders = selected_cats.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let mut sql = format!(
         "SELECT e.session, e.cat, e.kind, e.tool, e.agent, e.ts, e.seq,
-                snippet(fts, 0, char(1), char(2), '…', 40) AS snip, s.title, s.project, s.cwd
+                snippet(fts, 0, char(1), char(2), '…', 40) AS snip, s.title, s.project, s.cwd, COALESCE(s.source,'claude')
          FROM fts JOIN events e ON e.id = fts.rowid JOIN sessions s ON s.id = e.session
          WHERE fts MATCH ? AND e.cat IN ({})",
         cat_placeholders
@@ -313,6 +390,23 @@ pub fn search(
     if !proj.is_empty() {
         sql.push_str(" AND e.project = ?");
     }
+    if from.is_some() {
+        sql.push_str(" AND e.ts >= ?");
+    }
+    if to.is_some() {
+        sql.push_str(" AND e.ts < ?");
+    }
+    let tool = tool.unwrap_or_default();
+    if !tool.is_empty() {
+        sql.push_str(" AND e.tool = ?");
+    }
+    sql.push_str(match source.as_deref().unwrap_or("") {
+        "claude" => " AND COALESCE(s.source,'claude') NOT LIKE 'antigravity%'",
+        "code" => " AND COALESCE(s.source,'claude') = 'claude'",
+        "desktop" => " AND s.source = 'desktop'",
+        "antigravity" => " AND s.source LIKE 'antigravity%'",
+        _ => "",
+    });
     sql.push_str(&format!(" ORDER BY {} LIMIT ? OFFSET ?", order));
 
     let t0 = Instant::now();
@@ -348,6 +442,15 @@ pub fn search(
     if !proj.is_empty() {
         params_vec.push(Box::new(proj));
     }
+    if let Some(f) = from {
+        params_vec.push(Box::new(f));
+    }
+    if let Some(t) = to {
+        params_vec.push(Box::new(t));
+    }
+    if !tool.is_empty() {
+        params_vec.push(Box::new(tool));
+    }
     params_vec.push(Box::new(lim as i64));
     params_vec.push(Box::new(off as i64));
 
@@ -366,6 +469,7 @@ pub fn search(
             title: row.get(8)?,
             project: row.get(9)?,
             cwd: row.get(10)?,
+            source: row.get(11)?,
         })
     });
 
@@ -387,6 +491,23 @@ pub fn search(
     }
 }
 
+#[tauri::command]
+pub fn search(
+    q: String,
+    cats: Option<String>,
+    project: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    from: Option<i64>,
+    to: Option<i64>,
+    tool: Option<String>,
+    source: Option<String>,
+    state: tauri::State<AppState>,
+) -> SearchResponseDto {
+    search_data(q, cats, project, sort, limit, offset, from, to, tool, source, &state.shared)
+}
+
 #[derive(Serialize)]
 pub struct SessionDetailDto {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,11 +519,10 @@ pub struct SessionDetailDto {
     pub error: Option<String>,
 }
 
-#[tauri::command]
-pub fn session_detail(
+pub fn session_detail_data(
     id: String,
     agent: Option<String>,
-    state: tauri::State<AppState>,
+    state: &SharedState,
 ) -> SessionDetailDto {
     let conn = match state.db.lock() {
         Ok(c) => c,
@@ -418,7 +538,7 @@ pub fn session_detail(
 
     // Look up session row
     let sess_res = conn.query_row(
-        "SELECT id, project, file, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents FROM sessions WHERE id=?",
+        "SELECT id, project, file, title, cwd, first_prompt, first_ts, last_ts, n_me, n_agent, n_act, n_sub, n_agents, COALESCE(source,'claude') FROM sessions WHERE id=?",
         params![id],
         |row| {
             let file_str: String = row.get(2)?;
@@ -436,6 +556,7 @@ pub fn session_detail(
                     n_act: row.get(10)?,
                     n_sub: row.get(11)?,
                     n_agents: row.get(12)?,
+                    source: row.get(13)?,
                 },
                 file_str,
             ))
@@ -493,7 +614,9 @@ pub fn session_detail(
     }
 
     // Main session view
-    let raw = match fs::read_to_string(&session_file) {
+    let antigravity = crate::antigravity::is_source(&session_dto.source);
+    let read = if antigravity { crate::antigravity::read(&session_file) } else { fs::read_to_string(&session_file) };
+    let raw = match read {
         Ok(r) => r,
         Err(e) => {
             return SessionDetailDto {
@@ -504,7 +627,7 @@ pub fn session_detail(
             };
         }
     };
-    let items = view_items(&raw, false);
+    let items = if antigravity { stitch(crate::antigravity::parse(&raw).0) } else { view_items(&raw, false) };
 
     // List subagents
     let mut agents = Vec::new();
@@ -528,4 +651,86 @@ pub fn session_detail(
         agents: Some(agents),
         error: None,
     }
+}
+
+#[tauri::command]
+pub fn session_detail(
+    id: String,
+    agent: Option<String>,
+    state: tauri::State<AppState>,
+) -> SessionDetailDto {
+    session_detail_data(id, agent, &state.shared)
+}
+
+/// Token totals for one session file (main + subagents). Lines repeat per message id, so dedupe by id.
+pub fn session_usage_data(id: String, state: &SharedState) -> serde_json::Value {
+    let file: Option<String> = match state.db.lock() {
+        Ok(c) => c.query_row("SELECT file FROM sessions WHERE id=?", params![id], |r| r.get(0)).ok(),
+        Err(_) => None,
+    };
+    let Some(file) = file else { return serde_json::json!({ "error": "not found" }) };
+    let main = PathBuf::from(file);
+    let mut files = vec![main.clone()];
+    if let Ok(rd) = fs::read_dir(main.parent().unwrap_or_else(|| Path::new("")).join(&id).join("subagents")) {
+        files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "jsonl")));
+    }
+    let (mut inp, mut out, mut cr, mut cc, mut turns) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut models: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut seen = std::collections::HashSet::new();
+    for f in files {
+        let Ok(raw) = fs::read_to_string(f) else { continue };
+        for line in raw.lines() {
+            if !line.contains("\"usage\"") { continue }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let m = &v["message"];
+            let Some(u) = m.get("usage") else { continue };
+            if let Some(mid) = m["id"].as_str() { if !seen.insert(mid.to_string()) { continue } }
+            let g = |k: &str| u[k].as_u64().unwrap_or(0);
+            inp += g("input_tokens"); out += g("output_tokens");
+            cr += g("cache_read_input_tokens"); cc += g("cache_creation_input_tokens");
+            turns += 1;
+            if let Some(md) = m["model"].as_str() { *models.entry(md.to_string()).or_default() += 1; }
+        }
+    }
+    serde_json::json!({ "input": inp, "output": out, "cache_read": cr, "cache_create": cc, "turns": turns, "models": models })
+}
+
+#[tauri::command]
+pub fn session_usage(id: String, state: tauri::State<AppState>) -> serde_json::Value {
+    session_usage_data(id, &state.shared)
+}
+
+pub fn stats_data(
+    from: Option<i64>,
+    to: Option<i64>,
+    project: Option<String>,
+    state: &SharedState,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    crate::stats::aggregate(&conn, from.unwrap_or(0), to.unwrap_or(i64::MAX), &project.unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn stats(
+    from: Option<i64>,
+    to: Option<i64>,
+    project: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<serde_json::Value, String> {
+    stats_data(from, to, project, &state.shared)
+}
+
+#[tauri::command]
+pub fn lan_status(state: tauri::State<AppState>) -> crate::lan::LanStatusDto {
+    state.lan.status()
+}
+
+#[tauri::command]
+pub fn lan_set(
+    serve: Option<bool>,
+    always_serve: Option<bool>,
+    state: tauri::State<AppState>,
+) -> Result<crate::lan::LanStatusDto, String> {
+    state.lan.set(serve, always_serve)
 }

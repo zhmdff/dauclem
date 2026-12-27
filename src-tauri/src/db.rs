@@ -60,7 +60,24 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
             INSERT INTO fts(fts, rowid, text) VALUES('delete', old.id, old.text);
         END;
+
+        CREATE TABLE IF NOT EXISTS usage(
+            id TEXT PRIMARY KEY, session TEXT, project TEXT, cwd TEXT, model TEXT, ts INTEGER, sub INTEGER,
+            input INTEGER, output INTEGER, cache_read INTEGER, cache_create INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS tool_uses(
+            id TEXT PRIMARY KEY, session TEXT, project TEXT, ts INTEGER, tool TEXT, in_chars INTEGER, out_chars INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS prompts(id TEXT PRIMARY KEY, session TEXT, project TEXT, ts INTEGER);
     ")?;
+    if conn.prepare("SELECT source FROM sessions").is_err() {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN source TEXT")?;
+    }
+    // v1 added the usage tables, v2 the source column: blank the signatures once so every session is indexed again.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        conn.execute_batch("BEGIN; UPDATE sessions SET sig=''; PRAGMA user_version=2; COMMIT;")?;
+    }
     Ok(conn)
 }
 

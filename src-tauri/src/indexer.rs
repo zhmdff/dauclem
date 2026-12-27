@@ -1,5 +1,5 @@
 // indexer.rs — Port of src/indexer.js
-// Scans ~/.claude/projects and populates the SQLite database.
+// Scans ~/.claude/projects and ~/.gemini (Antigravity) and populates the SQLite database.
 
 use crate::parser::{parse_file, ParsedItem};
 use rusqlite::{params, Connection, Result};
@@ -30,9 +30,14 @@ pub struct SessionCandidate {
     pub subs: Vec<SubInfo>,
     pub sig: String,
     pub mtime_ms: u128,
+    /// "claude" (refined to "desktop" once parsed) or an Antigravity folder name.
+    pub source: &'static str,
+    /// Title and folder known from outside the transcript.
+    pub title: Option<String>,
+    pub cwd: Option<String>,
 }
 
-fn sig_of(path: &Path) -> (String, u128) {
+pub(crate) fn sig_of(path: &Path) -> (String, u128) {
     if let Ok(meta) = fs::metadata(path) {
         let size = meta.len();
         let mtime_ms = meta
@@ -110,10 +115,30 @@ pub fn scan(root: &Path) -> Vec<SessionCandidate> {
                 subs,
                 sig,
                 mtime_ms: mtime,
+                source: "claude",
+                title: None,
+                cwd: None,
             });
         }
     }
 
+    out
+}
+
+/// Session titles kept by the Claude Desktop app, by Claude Code session id.
+fn desktop_titles() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(root) = dirs::config_dir().map(|d| d.join("Claude").join("claude-code-sessions")) else { return out };
+    let list = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    for f in list(&root).iter().flat_map(|p| list(p)).flat_map(|p| list(&p)) {
+        if !f.file_name().map_or(false, |n| n.to_string_lossy().starts_with("local_")) {
+            continue;
+        }
+        let Some(v) = fs::read(&f).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        if let (Some(id), Some(title)) = (v["cliSessionId"].as_str(), v["title"].as_str().filter(|t| !t.trim().is_empty())) {
+            out.insert(id.to_string(), title.to_string());
+        }
+    }
     out
 }
 
@@ -225,18 +250,22 @@ impl EventCollector {
 }
 
 fn index_session(conn: &mut Connection, s: &SessionCandidate) -> Result<bool> {
-    let raw = match fs::read_to_string(&s.file) {
+    let antigravity = crate::antigravity::is_source(s.source);
+    let read = if antigravity { crate::antigravity::read(&s.file) } else { fs::read_to_string(&s.file) };
+    let raw = match read {
         Ok(t) => t,
         Err(_) => return Ok(false),
     };
 
-    let (items, meta) = parse_file(&raw, false);
+    let (items, meta) = if antigravity { crate::antigravity::parse(&raw) } else { parse_file(&raw, false) };
+    let source = if meta.entrypoint.as_deref() == Some("claude-desktop") { "desktop" } else { s.source };
     let mut collector = EventCollector::new();
 
     for it in &items {
         collector.add(it, None);
     }
 
+    let mut sub_raws = Vec::new();
     for sub in &s.subs {
         if let Ok(raw_sub) = fs::read_to_string(&sub.file) {
             let (sub_items, _) = parse_file(&raw_sub, true);
@@ -244,6 +273,7 @@ fn index_session(conn: &mut Connection, s: &SessionCandidate) -> Result<bool> {
             for it in &sub_items {
                 collector.add(it, Some(&sub.agent));
             }
+            sub_raws.push(raw_sub);
         }
     }
 
@@ -253,6 +283,7 @@ fn index_session(conn: &mut Connection, s: &SessionCandidate) -> Result<bool> {
 
     let title = meta
         .custom
+        .or_else(|| s.title.clone())
         .or(meta.title)
         .or_else(|| {
             collector.first_prompt.as_ref().map(|p| {
@@ -295,14 +326,14 @@ fn index_session(conn: &mut Connection, s: &SessionCandidate) -> Result<bool> {
 
     // Insert or replace session
     tx.execute(
-        "INSERT OR REPLACE INTO sessions(id,project,file,title,cwd,first_prompt,first_ts,last_ts,sig,n_me,n_agent,n_act,n_sub,n_agents)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO sessions(id,project,file,title,cwd,first_prompt,first_ts,last_ts,sig,n_me,n_agent,n_act,n_sub,n_agents,source)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             &s.id,
             &s.project,
             s.file.to_string_lossy(),
             title,
-            meta.cwd,
+            meta.cwd.as_ref().or(s.cwd.as_ref()),
             prompt_snippet,
             meta.first,
             meta.last,
@@ -311,9 +342,18 @@ fn index_session(conn: &mut Connection, s: &SessionCandidate) -> Result<bool> {
             collector.n_agent,
             collector.n_act,
             collector.n_sub,
-            s.subs.len() as i64
+            s.subs.len() as i64,
+            source
         ],
     )?;
+
+    // Stats stay Claude-only: most Antigravity steps have no token counts.
+    if !antigravity {
+        crate::stats::record(&tx, &s.id, &s.project, false, &raw)?;
+    }
+    for raw_sub in &sub_raws {
+        crate::stats::record(&tx, &s.id, &s.project, true, raw_sub)?;
+    }
 
     tx.commit()?;
     Ok(true)
@@ -346,9 +386,28 @@ pub fn index_all(
         }
     }
 
-    let found = scan(root);
+    let mut found = scan(root);
     if found.is_empty() {
         crate::logf!("scan found 0 sessions under {}", root.display());
+    }
+    let mut titles = desktop_titles();
+    for s in &mut found {
+        if let Some(t) = titles.remove(&s.id) {
+            s.sig.push('|');
+            s.sig.push_str(&t);
+            s.title = Some(t);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        // Antigravity records folder case inconsistently: reuse Claude's spelling, else the first one seen.
+        let mut names: HashMap<String, String> =
+            found.iter().map(|s| (s.project.to_lowercase(), s.project.clone())).collect();
+        for mut s in crate::antigravity::scan(&home.join(".gemini")) {
+            s.project = names.entry(s.project.to_lowercase()).or_insert(s.project).clone();
+            s.sig.push('|');
+            s.sig.push_str(&s.project);
+            found.push(s);
+        }
     }
     let alive_ids: HashSet<String> = found.iter().map(|s| s.id.clone()).collect();
     let mut todo: Vec<SessionCandidate> = found
